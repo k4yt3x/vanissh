@@ -4,6 +4,10 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -14,13 +18,22 @@
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 #include <openssl/rand.h>
+
+// ML-DSA-44 is only reachable through the provider API of OpenSSL 3, while
+// Ed25519 keys need no more than OpenSSL 1.1.1
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#define VANISSH_OPENSSL_PROVIDERS
+#endif
 
 #include "base64_encoder.h"
 
 namespace {
 
 constexpr std::string_view kEd25519AlgorithmName = "ssh-ed25519";
+constexpr std::string_view kMldsa44Ed25519AlgorithmName = "ssh-mldsa44-ed25519";
+constexpr size_t kMldsa44PublicKeySize = 1312;
 constexpr size_t kPrivateKeyCharsPerLine = 70;
 constexpr std::string_view kOpenSshKeyMagic = "openssh-key-v1";  // followed by a NUL
 constexpr size_t kOpenSshNoneCipherBlockSize = 8;
@@ -47,6 +60,34 @@ void put_string(std::string& out, std::string_view data) {
 std::span<const unsigned char> as_bytes(std::string_view s) {
     return {reinterpret_cast<const unsigned char*>(s.data()), s.size()};
 }
+
+static_assert(
+    Mldsa44Key::kPublicBlobPrefixSize ==
+    4 + kMldsa44Ed25519AlgorithmName.size() + 4 + kMldsa44PublicKeySize
+);
+
+std::string mldsa44_unavailable_message() {
+    return std::string("ML-DSA-44 is not available in ") + OpenSSL_version(OPENSSL_VERSION) +
+           "; mldsa44-ed25519 keys need OpenSSL 3.5 or newer with ML-DSA-44 enabled";
+}
+
+#ifdef VANISSH_OPENSSL_PROVIDERS
+struct PkeyDeleter {
+    void operator()(EVP_PKEY* key) const { EVP_PKEY_free(key); }
+};
+struct PkeyCtxDeleter {
+    void operator()(EVP_PKEY_CTX* ctx) const { EVP_PKEY_CTX_free(ctx); }
+};
+using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyDeleter>;
+using PkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, PkeyCtxDeleter>;
+
+// Reads a key parameter of exactly out.size() bytes
+bool get_octet_param(const EVP_PKEY* key, const char* name, std::span<unsigned char> out) {
+    size_t length = 0;
+    return EVP_PKEY_get_octet_string_param(key, name, out.data(), out.size(), &length) == 1 &&
+           length == out.size();
+}
+#endif
 
 // Checks text against the pattern; for case-insensitive matching the pattern
 // must be lower-cased
@@ -108,6 +149,42 @@ std::span<const unsigned char> as_bytes(std::string_view s) {
 }
 
 }  // namespace
+
+Mldsa44Key::Mldsa44Key() {
+#ifdef VANISSH_OPENSSL_PROVIDERS
+    const PkeyCtxPtr ctx(EVP_PKEY_CTX_new_from_name(nullptr, "ML-DSA-44", nullptr));
+    if (ctx == nullptr) {
+        throw std::runtime_error(mldsa44_unavailable_message());
+    }
+    EVP_PKEY* generated = nullptr;
+    if (EVP_PKEY_keygen_init(ctx.get()) <= 0 || EVP_PKEY_keygen(ctx.get(), &generated) <= 0) {
+        throw std::runtime_error("Could not generate an ML-DSA-44 key");
+    }
+    const PkeyPtr key(generated);
+
+    std::array<unsigned char, kMldsa44PublicKeySize> public_key{};
+    if (!get_octet_param(key.get(), "pub", public_key)) {
+        throw std::runtime_error("Could not export the ML-DSA-44 public key");
+    }
+    public_blob_prefix_.reserve(kPublicBlobPrefixSize);
+    put_string(public_blob_prefix_, kMldsa44Ed25519AlgorithmName);
+    put_uint32(public_blob_prefix_, static_cast<uint32_t>(kMldsa44PublicKeySize + kEd25519KeySize));
+    public_blob_prefix_.append(reinterpret_cast<const char*>(public_key.data()), public_key.size());
+
+    // Exported last: the destructor that cleanses it does not run if the
+    // constructor throws
+    if (!get_octet_param(key.get(), "seed", seed_)) {
+        OPENSSL_cleanse(seed_.data(), seed_.size());
+        throw std::runtime_error("Could not export the ML-DSA-44 key seed");
+    }
+#else
+    throw std::runtime_error(mldsa44_unavailable_message());
+#endif
+}
+
+Mldsa44Key::~Mldsa44Key() {
+    OPENSSL_cleanse(seed_.data(), seed_.size());
+}
 
 SSHKeyGenerator::~SSHKeyGenerator() {
     EVP_PKEY_free(private_key_);
@@ -187,9 +264,21 @@ std::string SSHKeyGenerator::public_key_blob() const {
         return "";
     }
     std::string blob;
-    put_string(blob, kEd25519AlgorithmName);
-    put_string(blob, public_key);
+    if (hybrid_ != nullptr) {
+        // The prefix ends with the length and first part of the composite
+        // public key, which the Ed25519 public key completes
+        blob.reserve(Mldsa44Key::kPublicBlobPrefixSize + kEd25519KeySize);
+        blob.append(hybrid_->public_blob_prefix());
+        blob.append(reinterpret_cast<const char*>(public_key.data()), public_key.size());
+    } else {
+        put_string(blob, kEd25519AlgorithmName);
+        put_string(blob, public_key);
+    }
     return blob;
+}
+
+std::string_view SSHKeyGenerator::algorithm_name() const {
+    return hybrid_ != nullptr ? kMldsa44Ed25519AlgorithmName : kEd25519AlgorithmName;
 }
 
 std::string SSHKeyGenerator::public_key_to_ssh() const {
@@ -197,7 +286,7 @@ std::string SSHKeyGenerator::public_key_to_ssh() const {
     if (blob.empty()) {
         return "";
     }
-    return std::string(kEd25519AlgorithmName) + ' ' + base64::encode(as_bytes(blob));
+    return std::string(algorithm_name()) + ' ' + base64::encode(as_bytes(blob));
 }
 
 // The fingerprint is the SHA-256 of the same blob the public key line encodes
@@ -216,6 +305,11 @@ std::string SSHKeyGenerator::fingerprint_to_sha256() const {
 // Serializes the key in OpenSSH's own private key format (PROTOCOL.key in the
 // OpenSSH sources), unencrypted, as ssh-keygen would write it.
 std::string SSHKeyGenerator::private_key_to_openssh() const {
+    const std::string public_blob = public_key_blob();
+    if (public_blob.empty()) {
+        return "";
+    }
+
     std::array<unsigned char, kEd25519KeySize> seed{};
     std::array<unsigned char, kEd25519KeySize> public_key{};
     size_t seed_length = seed.size();
@@ -231,20 +325,23 @@ std::string SSHKeyGenerator::private_key_to_openssh() const {
         return "";
     }
 
-    std::string public_blob;
-    put_string(public_blob, kEd25519AlgorithmName);
-    put_string(public_blob, public_key);
-
-    // OpenSSH stores the Ed25519 private key as the 64 bytes seed || public key
+    // OpenSSH stores the Ed25519 private key as the 64 bytes seed || public
+    // key, and the ssh-mldsa44-ed25519 one as ML-DSA-44 seed || Ed25519 seed
+    static_assert(Mldsa44Key::kSeedSize == kEd25519KeySize);
     std::array<unsigned char, 2 * kEd25519KeySize> secret{};
-    std::copy(seed.begin(), seed.end(), secret.begin());
-    std::copy(public_key.begin(), public_key.end(), secret.begin() + kEd25519KeySize);
+    if (hybrid_ != nullptr) {
+        std::copy(hybrid_->seed_.begin(), hybrid_->seed_.end(), secret.begin());
+        std::copy(seed.begin(), seed.end(), secret.begin() + Mldsa44Key::kSeedSize);
+    } else {
+        std::copy(seed.begin(), seed.end(), secret.begin());
+        std::copy(public_key.begin(), public_key.end(), secret.begin() + kEd25519KeySize);
+    }
 
     std::string private_section;
     put_uint32(private_section, check);
     put_uint32(private_section, check);
-    put_string(private_section, kEd25519AlgorithmName);
-    put_string(private_section, public_key);
+    // The key type and public key, encoded as in the public key blob
+    private_section += public_blob;
     put_string(private_section, secret);
     put_string(private_section, std::string_view());  // comment
     for (unsigned char pad = 1; private_section.size() % kOpenSshNoneCipherBlockSize != 0; ++pad) {
@@ -277,10 +374,11 @@ bool SSHKeyGenerator::matches(const VanityCriteria& criteria) const {
     // key pattern it is only computed for the keys that pass
     if (!criteria.key.empty()) [[likely]] {
         const std::string_view ssh_key = get_public_key_ssh();
-        if (ssh_key.size() <= kEd25519AlgorithmName.size()) [[unlikely]] {
-            return false;
+        const size_t name_size = algorithm_name().size();
+        if (ssh_key.size() <= name_size) [[unlikely]] {
+            throw std::runtime_error("Could not encode the public key");
         }
-        const std::string_view key = ssh_key.substr(kEd25519AlgorithmName.size() + 1);
+        const std::string_view key = ssh_key.substr(name_size + 1);
         if (!matches_text(key, kKeyTarget, criteria.key, criteria.case_insensitive)) [[likely]] {
             return false;
         }
@@ -289,7 +387,7 @@ bool SSHKeyGenerator::matches(const VanityCriteria& criteria) const {
     if (!criteria.fingerprint.empty()) {
         const std::string_view fingerprint = get_fingerprint_sha256();
         if (fingerprint.size() <= kFingerprintSha256Prefix.size()) [[unlikely]] {
-            return false;
+            throw std::runtime_error("Could not compute the public key fingerprint");
         }
         const std::string_view digest = fingerprint.substr(kFingerprintSha256Prefix.size());
         if (!matches_text(
@@ -306,8 +404,13 @@ VanityResult SSHKeyGenerator::generate_vanity_key(
     const VanityCriteria& criteria,
     int num_threads,
     std::atomic<bool>* stop_flag,
-    std::atomic<uint64_t>* total_attempts
+    std::atomic<uint64_t>* total_attempts,
+    const Mldsa44Key* hybrid
 ) {
+    if (hybrid != nullptr && !criteria.key.empty()) {
+        throw std::invalid_argument("mldsa44-ed25519 keys support only fingerprint patterns");
+    }
+
     if (num_threads <= 0) {
         num_threads = static_cast<int>(std::thread::hardware_concurrency());
         if (num_threads <= 0) {
@@ -330,23 +433,36 @@ VanityResult SSHKeyGenerator::generate_vanity_key(
         criteria.case_insensitive ? criteria.lowercased() : criteria;
 
     VanityResult result;
+    std::mutex error_mutex;
+    std::exception_ptr error;
     std::vector<std::thread> threads;
     threads.reserve(static_cast<size_t>(num_threads));
 
     for (int i = 0; i < num_threads; ++i) {
-        threads.emplace_back([=, &search_criteria, &found, &result]() {
+        threads.emplace_back([=, &search_criteria, &found, &result, &error_mutex, &error]() {
             // Pin each worker to a core to reduce context switching; failure is harmless
             cpu_set_t cpuset;
             CPU_ZERO(&cpuset);
             CPU_SET(static_cast<unsigned int>(i) % std::thread::hardware_concurrency(), &cpuset);
             pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
 
-            worker_thread(search_criteria, &found, stop_flag, total_attempts, &result);
+            try {
+                worker_thread(search_criteria, hybrid, &found, stop_flag, total_attempts, &result);
+            } catch (...) {
+                const std::lock_guard lock(error_mutex);
+                if (!error) {
+                    error = std::current_exception();
+                }
+                found.store(true);  // stops the other workers
+            }
         });
     }
 
     for (auto& thread : threads) {
         thread.join();
+    }
+    if (error) {
+        std::rethrow_exception(error);
     }
 
     result.attempts = total_attempts->load();
@@ -355,12 +471,13 @@ VanityResult SSHKeyGenerator::generate_vanity_key(
 
 void SSHKeyGenerator::worker_thread(
     const VanityCriteria& criteria,
+    const Mldsa44Key* hybrid,
     std::atomic<bool>* found,
     std::atomic<bool>* stop_flag,
     std::atomic<uint64_t>* total_attempts,
     VanityResult* result
 ) {
-    SSHKeyGenerator generator;
+    SSHKeyGenerator generator(hybrid);
     bool done = false;
 
     while (!done && !found->load(std::memory_order_relaxed) &&
@@ -369,7 +486,7 @@ void SSHKeyGenerator::worker_thread(
         uint64_t attempts = 0;
         for (uint64_t i = 0; i < kCheckInterval && !done; ++i) {
             if (!generator.generate_ed25519_key()) [[unlikely]] {
-                continue;
+                throw std::runtime_error("Could not generate an Ed25519 key");
             }
             ++attempts;
 

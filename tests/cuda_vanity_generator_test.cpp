@@ -6,8 +6,10 @@
 #include <barrier>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -25,7 +27,9 @@ enum class Mode {
     BadMatch,
     InitError,
     EnumerationError,
-    SelfTestError
+    SelfTestError,
+    // GPU 0 reports the key of the all-zero seed
+    ZeroSeed
 };
 
 struct Scenario {
@@ -37,6 +41,8 @@ struct Scenario {
     std::array<std::atomic<int>, 2> launches{};
     std::array<Bytes32, 2> first_seeds{};
     std::array<Bytes32, 2> result_seeds{};
+    // Hybrid blob prefix each GPU was last given
+    std::array<std::optional<std::string>, 2> prefixes{};
     std::atomic<uint64_t> attempts{0};
     std::atomic<bool>* stop = nullptr;
     std::barrier<> first_launch;
@@ -201,6 +207,46 @@ void test_failure(Mode mode) {
     check(!stop.load(), "worker failure changed the caller's interrupt flag");
 }
 
+// Both GPUs must search the blob prefix of the hybrid key, and the host must
+// verify the reported key as the complete hybrid key rather than as an
+// ssh-ed25519 key.
+void test_hybrid() {
+    const Mldsa44Key key;
+    SSHKeyGenerator hybrid(&key);
+    SSHKeyGenerator ed25519;
+    check(
+        hybrid.load_from_seed(Bytes32{}) && ed25519.load_from_seed(Bytes32{}),
+        "zero seed fixture failed"
+    );
+    const auto criteria_of = [](const SSHKeyGenerator& generator) {
+        VanityCriteria criteria;
+        criteria.fingerprint.prefix =
+            generator.get_fingerprint_sha256().substr(kFingerprintSha256Prefix.size());
+        return criteria;
+    };
+
+    Scenario state;
+    state.mode = Mode::ZeroSeed;
+    scenario = &state;
+    std::atomic<bool> stop(false);
+    std::atomic<uint64_t> attempts(0);
+    CudaVanityGenerator generator({});
+    const VanityResult result = generator.generate(criteria_of(hybrid), &stop, &attempts, &key);
+    check(
+        result.found && result.public_key_ssh == hybrid.get_public_key_ssh() &&
+            result.fingerprint_sha256 == hybrid.get_fingerprint_sha256() &&
+            !result.private_key_openssh.empty(),
+        "the winner was not returned as the complete hybrid key"
+    );
+    for (const auto& prefix : state.prefixes) {
+        check(prefix == key.public_blob_prefix(), "a GPU was not given the hybrid blob prefix");
+    }
+    expect_error(
+        [&] { generator.generate(criteria_of(ed25519), &stop, &attempts, &key); },
+        "failed host verification"
+    );
+}
+
 }  // namespace
 
 struct CudaBackend::Impl {
@@ -230,7 +276,16 @@ std::string CudaBackend::device_name() const {
 std::string CudaBackend::config_summary() const {
     return "simulated configuration";
 }
-void CudaBackend::set_criteria(const VanityCriteria&) {}
+void CudaBackend::set_criteria(
+    const VanityCriteria&,
+    std::optional<std::string_view> hybrid_prefix
+) {
+    std::optional<std::string>& prefix = scenario->prefixes[static_cast<size_t>(impl_->device)];
+    prefix.reset();
+    if (hybrid_prefix) {
+        prefix = std::string(*hybrid_prefix);
+    }
+}
 
 uint64_t CudaBackend::keys_per_launch(uint32_t batches) const {
     // Different rates help catch accidental counting with another GPU's configuration.
@@ -266,17 +321,20 @@ CudaLaunchResult CudaBackend::launch(const Bytes32& base_seed, uint32_t batches)
         scenario->stop->store(true);
         return {};
     }
-    const bool wins =
-        scenario->mode == Mode::BothWin || (scenario->mode == Mode::WinAndError && device == 1) ||
-        (scenario->mode == Mode::OneWins && device == scenario->winner) ||
-        ((scenario->mode == Mode::BadKey || scenario->mode == Mode::BadMatch) && device == 0);
+    const bool wins = scenario->mode == Mode::BothWin ||
+                      (scenario->mode == Mode::WinAndError && device == 1) ||
+                      (scenario->mode == Mode::OneWins && device == scenario->winner) ||
+                      ((scenario->mode == Mode::BadKey || scenario->mode == Mode::BadMatch ||
+                        scenario->mode == Mode::ZeroSeed) &&
+                       device == 0);
     if (!wins) {
         std::this_thread::yield();
         return {};
     }
     CudaLaunchResult result;
     result.found = true;
-    result.seed = scenario->mode == Mode::BadMatch ? Bytes32{} : base_seed;
+    result.seed = scenario->mode == Mode::BadMatch || scenario->mode == Mode::ZeroSeed ? Bytes32{}
+                                                                                       : base_seed;
     result.public_key = public_key(result.seed);
     scenario->result_seeds[index] = result.seed;
     if (scenario->mode == Mode::BadKey) {
@@ -285,7 +343,18 @@ CudaLaunchResult CudaBackend::launch(const Bytes32& base_seed, uint32_t batches)
     return result;
 }
 
-int main() try {
+// With --hybrid, runs only the ssh-mldsa44-ed25519 test, which needs an
+// OpenSSL with ML-DSA-44.
+int main(int argc, char* argv[]) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--hybrid") {
+        test_hybrid();
+        std::printf("%d hybrid multi-GPU coordination checks passed\n", checks);
+        return 0;
+    }
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: %s [--hybrid]\n", argv[0]);
+        return 2;
+    }
     test_selection();
     // Repeat the simultaneous-winner race without depending on thread ordering.
     for (int i = 0; i < 25; ++i) {

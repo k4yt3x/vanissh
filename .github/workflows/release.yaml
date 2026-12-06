@@ -29,6 +29,15 @@ jobs:
     permissions:
       contents: read
 
+    # ML-DSA-44 needs OpenSSL 3.5, which Ubuntu 22.04 and similar glibc 2.35 systems do not ship,
+    # so the 3.5 LTS release is built here and linked statically. To update, take the version
+    # and SHA-256 from https://openssl-library.org/source/ and check the tarball's PGP signature
+    # against a key in the release's doc/fingerprints.txt.
+    env:
+      OPENSSL_VERSION: "3.5.10"
+      OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+      OPENSSL_PREFIX: /opt/vanissh-openssl
+
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -43,8 +52,26 @@ jobs:
           add-apt-repository -y ppa:ubuntu-toolchain-r/test
           apt-get update
           apt-get install -y --no-install-recommends \
-            g++-14 ninja-build pkg-config python3-pip libssl-dev openssh-client
+            g++-14 ninja-build pkg-config python3-pip openssh-client curl ca-certificates make perl
           python3 -m pip install --no-cache-dir 'meson>=1.1'
+
+      # The image has no libssl-dev, so Meson can only find this OpenSSL. no-module leaves no
+      # provider to load from disk. OPENSSLDIR is a directory no system ships, so the binary
+      # ignores the host's openssl.cnf: that file is written for the host's OpenSSL and can
+      # replace the default provider with ones this build cannot load.
+      - name: Build OpenSSL
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o openssl.tar.gz \
+            "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
+          echo "$OPENSSL_SHA256  openssl.tar.gz" | sha256sum -c -
+          tar -xzf openssl.tar.gz
+          cd "openssl-$OPENSSL_VERSION"
+          CC=gcc-14 ./Configure --prefix="$OPENSSL_PREFIX" --libdir=lib \
+            --openssldir="$OPENSSL_PREFIX/ssl" no-shared no-module
+          make -j"$(nproc)" build_libs
+          make install_dev
+          cp LICENSE.txt "$OPENSSL_PREFIX/"
 
       # Meson links libstdc++ explicitly on behalf of the CUDA objects, which would override
       # -static-libstdc++. -lstdc++ resolves in GCC's own library directory, which Meson lists
@@ -53,20 +80,40 @@ jobs:
         run: |
           rm "$(g++-14 -print-file-name=libstdc++.so)"
           CXX=g++-14 meson setup build --buildtype=release \
+            --pkg-config-path="$OPENSSL_PREFIX/lib/pkgconfig" \
             -Denable_native=false -Denable_cuda=enabled -Dgpu_arch=all-major \
             -Dcpp_link_args='-static-libstdc++ -static-libgcc'
 
       - name: Build
         run: meson compile -C build
 
-      # Run host-side coordination, CLI and CPU tests without requiring a GPU.
+      # Run host-side coordination, CLI and CPU tests without requiring a GPU. This image's
+      # OpenSSH predates hybrid keys, so the verify job runs the hybrid OpenSSH test instead.
       - name: Test (without GPU)
         run: meson test -C build --print-errorlogs --no-suite gpu
+
+      # The image's own libcrypto is OpenSSL 3.0, which has no ML-DSA, so generating a hybrid key
+      # here shows the binary uses its static OpenSSL.
+      - name: Check that the binary is self-contained
+        run: |
+          if readelf -d build/vanissh | grep -E 'NEEDED.*lib(crypto|ssl)\.so'; then
+            echo "::error::vanissh is dynamically linked against OpenSSL"
+            exit 1
+          fi
+          glibc=$(objdump -T build/vanissh | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
+          if [ "$(printf '%s\n' "$glibc" GLIBC_2.35 | sort -V | tail -n 1)" != GLIBC_2.35 ]; then
+            echo "::error::vanissh requires $glibc, newer than the documented glibc 2.35"
+            exit 1
+          fi
+          key_dir=$(mktemp -d)
+          trap 'rm -rf "$key_dir"' EXIT
+          build/vanissh -t mldsa44-ed25519 -P A -o "$key_dir/id" | grep '^ssh-mldsa44-ed25519 '
 
       - name: Package
         run: |
           mkdir -p staging
           cp build/vanissh LICENSE README.md CHANGELOG.md staging/
+          cp "$OPENSSL_PREFIX/LICENSE.txt" staging/LICENSE-OpenSSL.txt
           tar -czf ${{ matrix.artifact }}.tar.gz -C staging .
           sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256
 
@@ -76,8 +123,46 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}.tar.gz*
 
-  release:
+  verify:
     needs: build
+    name: Verify (linux-amd64)
+    runs-on: ubuntu-latest
+    # Debian forky packages OpenSSH 10.6, the first release that supports ssh-mldsa44-ed25519.
+    container: debian:forky
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends openssh-client python3
+
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: vanissh-linux-amd64
+          path: artifact
+
+      - name: Unpack
+        run: |
+          cd artifact
+          sha256sum -c vanissh-linux-amd64.tar.gz.sha256
+          tar -xzf vanissh-linux-amd64.tar.gz
+
+      # The test exits with 77 when OpenSSH cannot verify hybrid keys, which fails this step.
+      - name: Test hybrid keys against OpenSSH
+        run: python3 tests/hybrid_test.py artifact/vanissh -j 2
+
+  release:
+    needs: [build, verify]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
 

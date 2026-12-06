@@ -6,12 +6,16 @@
 #include <format>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include <openssl/rand.h>
+
+static_assert(Mldsa44Key::kPublicBlobPrefixSize == kHybridPrefixSize);
 
 namespace {
 
@@ -55,11 +59,16 @@ VanityResult search_device(
     CudaBackend& backend,
     const VanityCriteria& criteria,
     const VanityCriteria& check_criteria,
+    const Mldsa44Key* hybrid,
     std::atomic<bool>* stop_flag,
     const std::atomic<bool>& finished,
     std::atomic<uint64_t>* total_attempts
 ) {
-    backend.set_criteria(criteria);
+    std::optional<std::string_view> hybrid_prefix;
+    if (hybrid != nullptr) {
+        hybrid_prefix = hybrid->public_blob_prefix();
+    }
+    backend.set_criteria(criteria, hybrid_prefix);
 
     VanityResult result;
 
@@ -73,7 +82,7 @@ VanityResult search_device(
         total_attempts->fetch_add(backend.keys_per_launch(iterations), std::memory_order_relaxed);
 
         if (launch.found) {
-            SSHKeyGenerator generator;
+            SSHKeyGenerator generator(hybrid);
             Bytes32 host_key{};
             if (!generator.load_from_seed(launch.seed) || !generator.get_raw_public_key(host_key)) {
                 throw std::runtime_error("OpenSSL rejected the seed found by the GPU");
@@ -155,8 +164,12 @@ void CudaVanityGenerator::self_test(size_t count) {
 VanityResult CudaVanityGenerator::generate(
     const VanityCriteria& criteria,
     std::atomic<bool>* stop_flag,
-    std::atomic<uint64_t>* total_attempts
+    std::atomic<uint64_t>* total_attempts,
+    const Mldsa44Key* hybrid
 ) {
+    if (hybrid != nullptr && !criteria.key.empty()) {
+        throw std::invalid_argument("mldsa44-ed25519 keys support only fingerprint patterns");
+    }
     const VanityCriteria check_criteria =
         criteria.case_insensitive ? criteria.lowercased() : criteria;
     // Separate from the caller's interrupt flag: success is not an interruption.
@@ -172,7 +185,13 @@ VanityResult CudaVanityGenerator::generate(
             workers.emplace_back([&, i] {
                 try {
                     VanityResult candidate = search_device(
-                        *backends_[i], criteria, check_criteria, stop_flag, finished, total_attempts
+                        *backends_[i],
+                        criteria,
+                        check_criteria,
+                        hybrid,
+                        stop_flag,
+                        finished,
+                        total_attempts
                     );
                     if (candidate.found) {
                         std::lock_guard lock(mutex);

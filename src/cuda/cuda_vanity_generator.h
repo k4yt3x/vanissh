@@ -28,10 +28,15 @@ class CudaVanityGenerator {
     // Throws std::runtime_error on any mismatch.
     void self_test(size_t count);
 
+    // With hybrid, searches for the Ed25519 half of an ssh-mldsa44-ed25519 key
+    // made with that ML-DSA-44 key, which takes only fingerprint patterns; the
+    // GPUs get only its public blob prefix. Throws std::invalid_argument for
+    // public key patterns with hybrid.
     VanityResult generate(
         const VanityCriteria& criteria,
         std::atomic<bool>* stop_flag,
-        std::atomic<uint64_t>* total_attempts
+        std::atomic<uint64_t>* total_attempts,
+        const Mldsa44Key* hybrid = nullptr
     );
 
    private:

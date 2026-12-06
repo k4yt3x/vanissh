@@ -678,8 +678,7 @@ __device__ __forceinline__ void sha512_seed_to_scalar(const uint32_t seed[8], ui
 }
 
 // ---------------------------------------------------------------------------
-// SHA-256 of the ssh-ed25519 public key blob (single block): the OpenSSH
-// fingerprint of the key.
+// SHA-256 for the OpenSSH fingerprints of the public key blobs
 // ---------------------------------------------------------------------------
 
 __constant__ uint32_t kSha256K[64] = {
@@ -700,31 +699,23 @@ __device__ __forceinline__ uint32_t rotr32(uint32_t x) {
     return __funnelshift_r(x, x, N);
 }
 
-// pk: public key as little-endian words. digest: SHA-256 of the 51-byte blob
-// (uint32 11, "ssh-ed25519", uint32 32, key) as big-endian words, i.e.
-// digest[0] >> 24 is the first digest byte.
-//
-// The blob, the 0x80 terminator and the bit length fill exactly one block.
-// The rounds are rolled like in SHA-512 above.
-__device__ __forceinline__ void sha256_pubkey_blob(const uint32_t pk[8], uint32_t digest[8]) {
-    // The key starts at byte 19, so its words straddle the message words.
-    uint32_t w[16];
-    w[0] = 11;                                    // length of "ssh-ed25519"
-    w[1] = 0x7373682du;                           // "ssh-"
-    w[2] = 0x65643235u;                           // "ed25"
-    w[3] = 0x35313900u;                           // "519", high byte of the key length
-    w[4] = 0x00002000u | (bswap32(pk[0]) >> 24);  // key length 32, first key byte
-#pragma unroll
-    for (int i = 0; i < 7; ++i) {
-        w[5 + i] = __funnelshift_l(bswap32(pk[i + 1]), bswap32(pk[i]), 8);
-    }
-    w[12] = (bswap32(pk[7]) << 8) | 0x80u;  // last three key bytes, terminator
-    w[13] = 0;
-    w[14] = 0;
-    w[15] = 51 * 8;  // message length in bits
+__device__ __forceinline__ void sha256_init(uint32_t state[8]) {
+    state[0] = 0x6a09e667u;
+    state[1] = 0xbb67ae85u;
+    state[2] = 0x3c6ef372u;
+    state[3] = 0xa54ff53au;
+    state[4] = 0x510e527fu;
+    state[5] = 0x9b05688cu;
+    state[6] = 0x1f83d9abu;
+    state[7] = 0x5be0cd19u;
+}
 
-    uint32_t a = 0x6a09e667u, b = 0xbb67ae85u, c = 0x3c6ef372u, d = 0xa54ff53au, e = 0x510e527fu,
-             f = 0x9b05688cu, g = 0x1f83d9abu, h = 0x5be0cd19u;
+// One SHA-256 compression of the 16 big-endian message words w into state; w
+// is overwritten by the message schedule. The rounds are rolled like in
+// SHA-512 above.
+__device__ __forceinline__ void sha256_compress(uint32_t state[8], uint32_t w[16]) {
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4], f = state[5],
+             g = state[6], h = state[7];
 
 #pragma unroll 1
     for (int block = 0; block < 4; ++block) {
@@ -757,14 +748,40 @@ __device__ __forceinline__ void sha256_pubkey_blob(const uint32_t pk[8], uint32_
         }
     }
 
-    digest[0] = a + 0x6a09e667u;
-    digest[1] = b + 0xbb67ae85u;
-    digest[2] = c + 0x3c6ef372u;
-    digest[3] = d + 0xa54ff53au;
-    digest[4] = e + 0x510e527fu;
-    digest[5] = f + 0x9b05688cu;
-    digest[6] = g + 0x1f83d9abu;
-    digest[7] = h + 0x5be0cd19u;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+// pk: public key as little-endian words. digest: SHA-256 of the 51-byte
+// ssh-ed25519 blob (uint32 11, "ssh-ed25519", uint32 32, key) as big-endian
+// words, i.e. digest[0] >> 24 is the first digest byte.
+//
+// The blob, the 0x80 terminator and the bit length fill exactly one block.
+__device__ __forceinline__ void sha256_pubkey_blob(const uint32_t pk[8], uint32_t digest[8]) {
+    // The key starts at byte 19, so its words straddle the message words.
+    uint32_t w[16];
+    w[0] = 11;                                    // length of "ssh-ed25519"
+    w[1] = 0x7373682du;                           // "ssh-"
+    w[2] = 0x65643235u;                           // "ed25"
+    w[3] = 0x35313900u;                           // "519", high byte of the key length
+    w[4] = 0x00002000u | (bswap32(pk[0]) >> 24);  // key length 32, first key byte
+#pragma unroll
+    for (int i = 0; i < 7; ++i) {
+        w[5 + i] = __funnelshift_l(bswap32(pk[i + 1]), bswap32(pk[i]), 8);
+    }
+    w[12] = (bswap32(pk[7]) << 8) | 0x80u;  // last three key bytes, terminator
+    w[13] = 0;
+    w[14] = 0;
+    w[15] = 51 * 8;  // message length in bits
+
+    sha256_init(digest);
+    sha256_compress(digest, w);
 }
 
 }  // namespace ed25519

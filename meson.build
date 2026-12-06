@@ -1,7 +1,7 @@
 project(
   'vanissh',
   'cpp',
-  version: '3.0.1',
+  version: '3.1.0',
   meson_version: '>=1.1',
   default_options: ['cpp_std=c++23', 'cuda_std=c++17', 'b_lto=true'],
 )
@@ -93,6 +93,17 @@ test('smoke test (cpu)', smoke_test, args: [vanissh, '-j', '2'], timeout: 120)
 device_options_test = find_program('tests/device_options_test.sh')
 test('device selection options', device_options_test, args: [vanissh], timeout: 30)
 
+key_type_test = find_program('tests/key_type_test.sh')
+have_mldsa = openssl_dep.version().version_compare('>=3.5')
+test('key type options', key_type_test, args: [vanissh] + (have_mldsa ? [] : ['no-mldsa']), timeout: 30)
+if have_mldsa
+  hybrid_test = find_program('tests/hybrid_test.py')
+  test('hybrid OpenSSH (cpu)', hybrid_test, args: [vanissh, '-j', '2'], timeout: 120)
+  if have_cuda
+    test('hybrid OpenSSH (gpu)', hybrid_test, args: [vanissh, '-g', 'all'], timeout: 120, suite: 'gpu')
+  endif
+endif
+
 # Encodings and the CPU matcher against an independent reference
 matcher_test = executable(
   'matcher_test',
@@ -117,6 +128,9 @@ cuda_generator_test = executable(
   include_directories: 'src',
 )
 test('multi-GPU coordination', cuda_generator_test, timeout: 30)
+if have_mldsa
+  test('hybrid multi-GPU coordination', cuda_generator_test, args: ['--hybrid'], timeout: 30)
+endif
 
 # Every combination of target, pattern kind and case mode, end to end; takes
 # minutes, so the default test setup below skips the 'extended' suite

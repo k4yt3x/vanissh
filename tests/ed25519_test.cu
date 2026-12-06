@@ -14,6 +14,10 @@
 // - The device pattern matcher is compared with an independent string-based
 //   reference for random criteria over the public key and fingerprint strings
 //   of random and adversarial keys.
+// - The ssh-mldsa44-ed25519 fingerprint, hashed from a midstate of its blob
+//   prefix, is compared exactly with OpenSSL's one-shot SHA-256 of the whole
+//   blob for random and adversarial prefixes and keys, through prefix changes,
+//   returns to an earlier prefix and refused uploads.
 
 #include <array>
 #include <cstdint>
@@ -126,6 +130,14 @@ __global__ void match_kernel(const uint32_t* pks, uint8_t* out, int count) {
         return;
     }
     out[i] = matches_criteria(pks + 8 * i) ? 1 : 0;
+}
+
+__global__ void hybrid_sha256_kernel(const uint32_t* pks, uint32_t* digests, int count) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= count) {
+        return;
+    }
+    sha256_hybrid_blob(pks + 8 * i, digests + 8 * i);
 }
 
 __global__ void gen_positions_kernel(NielsEntry* bases) {
@@ -569,8 +581,6 @@ void test_field_ops(const Field& field, std::mt19937_64& rng) {
 // SHA-512 and OpenSSL key derivation helpers
 // ---------------------------------------------------------------------------
 
-using Bytes32 = std::array<uint8_t, 32>;
-
 Bytes32 random_bytes(std::mt19937_64& rng) {
     Bytes32 b;
     for (auto& x : b) {
@@ -719,7 +729,7 @@ void test_matcher(std::mt19937_64& rng) {
         if (t == 0) {
             criteria = VanityCriteria{};  // empty criteria match everything
         }
-        upload_criteria(criteria);
+        upload_patterns(encode_criteria(criteria));
         match_kernel<<<(count + 255) / 256, 256>>>(d_pks, d_out, count);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaMemcpy(out.data(), d_out, count, cudaMemcpyDeviceToHost));
@@ -739,6 +749,142 @@ void test_matcher(std::mt19937_64& rng) {
     cudaFree(d_pks);
     cudaFree(d_out);
     std::printf("matcher: %d criteria x %d keys, %d expected matches\n", trials, count, positives);
+}
+
+// ---------------------------------------------------------------------------
+// ssh-mldsa44-ed25519 fingerprints
+// ---------------------------------------------------------------------------
+
+// The size of the whole blob is restated here rather than derived from
+// kHybridPrefixSize, so that the two cannot drift apart together.
+constexpr size_t kHybridBlobSize = 1371;
+
+// A blob prefix shaped like Mldsa44Key::public_blob_prefix: string
+// "ssh-mldsa44-ed25519", the length of the composite key, then a random
+// stand-in for the 1312-byte ML-DSA-44 public key
+std::string random_hybrid_prefix(std::mt19937_64& rng) {
+    std::string prefix("\0\0\0\x13ssh-mldsa44-ed25519\0\0\x05\x40", 27);
+    while (prefix.size() < kHybridBlobSize - 32) {
+        prefix += static_cast<char>(rng());
+    }
+    return prefix;
+}
+
+// SHA-256 of the whole blob in one call, as OpenSSL computes it
+Bytes32 openssl_hybrid_fingerprint(const std::string& prefix, const Bytes32& pk) {
+    std::string blob = prefix;
+    blob.append(reinterpret_cast<const char*>(pk.data()), pk.size());
+    Bytes32 digest{};
+    unsigned int length = 0;
+    if (blob.size() != kHybridBlobSize ||
+        EVP_Digest(blob.data(), blob.size(), digest.data(), &length, EVP_sha256(), nullptr) != 1 ||
+        length != digest.size()) {
+        std::fprintf(stderr, "OpenSSL hybrid fingerprint failed\n");
+        std::exit(2);
+    }
+    return digest;
+}
+
+// Random keys, and keys whose bytes padding or a misplaced byte would produce
+std::vector<Bytes32> hybrid_test_keys(std::mt19937_64& rng, int count) {
+    std::vector<Bytes32> keys(count);
+    for (auto& key : keys) {
+        key = random_bytes(rng);
+    }
+    keys[0].fill(0);
+    keys[1].fill(0xff);
+    keys[2].fill(0x80);
+    for (size_t i = 0; i < keys[3].size(); ++i) {
+        keys[3][i] = static_cast<uint8_t>(i);
+    }
+    return keys;
+}
+
+// Hashes every key on the device with the prefix last uploaded and compares
+// each digest with OpenSSL's one-shot hash under `prefix`
+void check_hybrid_digests(
+    const std::vector<Bytes32>& keys,
+    const uint32_t* d_pks,
+    uint32_t* d_digests,
+    const std::string& prefix,
+    const std::string& step
+) {
+    const int count = static_cast<int>(keys.size());
+    hybrid_sha256_kernel<<<(count + 255) / 256, 256>>>(d_pks, d_digests, count);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<uint32_t> digests(keys.size() * 8);
+    CUDA_CHECK(cudaMemcpy(digests.data(), d_digests, digests.size() * 4, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < count; ++i) {
+        ++g_checks;
+        const Bytes32 want = openssl_hybrid_fingerprint(prefix, keys[i]);
+        Bytes32 got{};
+        for (size_t j = 0; j < got.size(); ++j) {
+            // The device returns big-endian words
+            got[j] = static_cast<uint8_t>(digests[i * 8 + j / 4] >> (24 - 8 * (j % 4)));
+        }
+        if (want != got) {
+            fail(
+                "hybrid fingerprint mismatch (" + step + ") for key " + hex(keys[i].data(), 32) +
+                ": got " + hex(got.data(), 32) + " want " + hex(want.data(), 32)
+            );
+        }
+    }
+}
+
+void test_hybrid_sha256(std::mt19937_64& rng) {
+    const int count = 2048;
+    const std::vector<Bytes32> keys = hybrid_test_keys(rng, count);
+    std::vector<uint32_t> pks(count * 8);
+    for (int i = 0; i < count; ++i) {
+        std::memcpy(&pks[i * 8], keys[i].data(), 32);
+    }
+    uint32_t* d_pks = nullptr;
+    uint32_t* d_digests = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_pks, pks.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_digests, pks.size() * 4));
+    CUDA_CHECK(cudaMemcpy(d_pks, pks.data(), pks.size() * 4, cudaMemcpyHostToDevice));
+
+    // Single-byte changes at the edges of the midstate and of the block words
+    // must reach the digest; returning to an earlier prefix must restore it.
+    const size_t midstate_bytes = 64 * kHybridMidstateBlocks;
+    const std::string first = random_hybrid_prefix(rng);
+    std::vector<std::pair<std::string, std::string>> steps = {
+        {"first", first},
+        {"second", random_hybrid_prefix(rng)},
+        {"first again", first},
+    };
+    for (const size_t pos : {size_t{0}, midstate_bytes - 1, midstate_bytes, first.size() - 1}) {
+        std::string changed = first;
+        changed[pos] = static_cast<char>(changed[pos] ^ 0x01);
+        steps.emplace_back("byte " + std::to_string(pos) + " changed", changed);
+    }
+    for (const char fill : {'\x00', '\xff', '\x80'}) {
+        steps.emplace_back(
+            "filled with " + hex(reinterpret_cast<const uint8_t*>(&fill), 1),
+            std::string(first.size(), fill)
+        );
+    }
+    steps.emplace_back("first at the end", first);
+
+    for (const auto& [step, prefix] : steps) {
+        upload_hybrid_prefix(prefix);
+        check_hybrid_digests(keys, d_pks, d_digests, prefix, step);
+    }
+
+    // A refused prefix leaves the last accepted one in place.
+    for (const size_t size : {size_t{0}, kHybridBlobSize - 33, kHybridBlobSize - 31}) {
+        ++g_checks;
+        try {
+            upload_hybrid_prefix(std::string(size, '\x5a'));
+            fail("hybrid prefix of " + std::to_string(size) + " bytes was accepted");
+        } catch (const std::runtime_error&) {
+        }
+    }
+    check_hybrid_digests(keys, d_pks, d_digests, first, "after refused prefixes");
+
+    cudaFree(d_pks);
+    cudaFree(d_digests);
+    std::printf("hybrid sha256: %zu prefixes x %d keys\n", steps.size() + 1, count);
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +1112,7 @@ int main() {
     test_sha512(rng);
     test_sha256(rng);
     test_matcher(rng);
+    test_hybrid_sha256(rng);
 
     NielsEntry* d_bases = nullptr;
     NielsEntry* d_table = nullptr;

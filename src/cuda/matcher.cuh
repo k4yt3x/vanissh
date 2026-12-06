@@ -1,18 +1,21 @@
 #pragma once
 
 // Pattern matching on the device against the base64 form of the public key
-// and against its SHA-256 fingerprint. Included by the backend and by the
-// unit tests: everything here, including the constant memory, is local to
-// the including translation unit.
+// and against its SHA-256 fingerprint, for ssh-ed25519 keys and for
+// ssh-mldsa44-ed25519 keys. Included by the backend and by the unit tests:
+// everything here, including the constant memory, is local to the including
+// translation unit.
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include <cuda_runtime.h>
 
+#include "cuda_backend.h"
 #include "ed25519.cuh"
 #include "vanity_pattern.h"
 
@@ -55,6 +58,29 @@ __constant__ PatternTable c_patterns;
 // constant header bytes of the blob: "AAAAC3NzaC1lZDI1NTE5AAAA".
 __constant__ uint8_t c_fixed_sextets[24] = {0,  0, 0, 0,  2,  55, 13, 51, 26, 2, 53, 37,
                                             25, 3, 8, 53, 13, 19, 4,  57, 0,  0, 0,  0};
+
+// The SHA-256 of an ssh-mldsa44-ed25519 blob, kHybridPrefixSize bytes fixed
+// by the ML-DSA-44 key followed by the 32-byte Ed25519 key, starts with 20
+// blocks of prefix bytes alone. The 21st block holds the other 59 prefix
+// bytes and the first 5 key bytes; the 22nd the other 27 key bytes and the
+// padding.
+constexpr int kHybridMidstateBlocks = 20;
+constexpr int kHybridBlobBytes = static_cast<int>(kHybridPrefixSize) + 32;
+static_assert(
+    kHybridPrefixSize == 64 * kHybridMidstateBlocks + 59,
+    "sha256_hybrid_blob is laid out for this prefix size"
+);
+
+// Hash of the prefix of the current hybrid key
+struct HybridHash {
+    // SHA-256 state after the first kHybridMidstateBlocks blocks
+    uint32_t midstate[8];
+    // Big-endian message words of the next block: 14 words of prefix bytes,
+    // then the last three prefix bytes above a zero byte for the key
+    uint32_t block[15];
+};
+
+__constant__ HybridHash c_hybrid;
 
 // ---------------------------------------------------------------------------
 // Device code
@@ -143,10 +169,8 @@ __device__ __forceinline__ bool matches_key(const uint32_t pk[8]) {
     return matches_target(sx, kKeyChars, kKeyFixedChars, kTargetKey);
 }
 
-// Checks the SHA-256 fingerprint of the key against the fingerprint patterns.
-__device__ __forceinline__ bool matches_fingerprint(const uint32_t pk[8]) {
-    uint32_t digest[8];
-    ed25519::sha256_pubkey_blob(pk, digest);
+// Checks a SHA-256 digest (big-endian words) against the fingerprint patterns.
+__device__ __forceinline__ bool matches_digest(const uint32_t digest[8]) {
     uint8_t bytes[32];
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
@@ -157,10 +181,83 @@ __device__ __forceinline__ bool matches_fingerprint(const uint32_t pk[8]) {
     return matches_target(sx, kFingerprintChars, 0, kTargetFingerprint);
 }
 
+// Checks the SHA-256 fingerprint of the key against the fingerprint patterns.
+__device__ __forceinline__ bool matches_fingerprint(const uint32_t pk[8]) {
+    uint32_t digest[8];
+    ed25519::sha256_pubkey_blob(pk, digest);
+    return matches_digest(digest);
+}
+
 // The key is checked first because its sextets come for free, so with a key
 // pattern the fingerprint is only hashed for the rare keys that pass.
 __device__ __forceinline__ bool matches_criteria(const uint32_t pk[8]) {
     return matches_key(pk) && (!c_patterns.match_fingerprint || matches_fingerprint(pk));
+}
+
+// pk: Ed25519 public key as little-endian words. digest: SHA-256 of the
+// ssh-mldsa44-ed25519 blob it completes, the prefix in c_hybrid, as
+// big-endian words like sha256_pubkey_blob.
+__device__ __forceinline__ void sha256_hybrid_blob(const uint32_t pk[8], uint32_t digest[8]) {
+    // The key starts at byte 3 of a message word, as in the ssh-ed25519 blob.
+    uint32_t key[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        key[i] = ed25519::bswap32(pk[i]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        digest[i] = c_hybrid.midstate[i];
+    }
+
+    uint32_t w[16];
+#pragma unroll
+    for (int i = 0; i < 14; ++i) {
+        w[i] = c_hybrid.block[i];
+    }
+    w[14] = c_hybrid.block[14] | (key[0] >> 24);
+    w[15] = __funnelshift_l(key[1], key[0], 8);
+    ed25519::sha256_compress(digest, w);
+
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        w[i] = __funnelshift_l(key[i + 2], key[i + 1], 8);
+    }
+    w[6] = (key[7] << 8) | 0x80u;  // last three key bytes, terminator
+#pragma unroll
+    for (int i = 7; i < 15; ++i) {
+        w[i] = 0;
+    }
+    w[15] = kHybridBlobBytes * 8;  // message length in bits
+    ed25519::sha256_compress(digest, w);
+}
+
+// The criteria of a hybrid key, which may only hold fingerprint patterns
+__device__ __forceinline__ bool matches_hybrid_criteria(const uint32_t pk[8]) {
+    uint32_t digest[8];
+    sha256_hybrid_blob(pk, digest);
+    return matches_digest(digest);
+}
+
+// Big-endian message words of the blocks before the hybrid midstate
+struct HybridMidstateBlocks {
+    uint32_t words[16 * kHybridMidstateBlocks];
+};
+
+__device__ uint32_t g_hybrid_midstate[8];
+
+__global__ void hybrid_midstate_kernel(const HybridMidstateBlocks blocks) {
+    uint32_t state[8];
+    ed25519::sha256_init(state);
+    for (int block = 0; block < kHybridMidstateBlocks; ++block) {
+        uint32_t w[16];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = blocks.words[16 * block + i];
+        }
+        ed25519::sha256_compress(state, w);
+    }
+    for (int i = 0; i < 8; ++i) {
+        g_hybrid_midstate[i] = state[i];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,15 +309,55 @@ PatternTable encode_criteria(const VanityCriteria& criteria) {
     return table;
 }
 
-// Encodes the criteria and copies them to the current device
-void upload_criteria(const VanityCriteria& criteria) {
-    const PatternTable table = encode_criteria(criteria);
-    const cudaError_t err = cudaMemcpyToSymbol(c_patterns, &table, sizeof(table));
+void check(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
         throw std::runtime_error(
-            std::string("CUDA error (cudaMemcpyToSymbol patterns): ") + cudaGetErrorString(err)
+            std::string("CUDA error (") + what + "): " + cudaGetErrorString(err)
         );
     }
+}
+
+// Copies encoded criteria to the current device
+void upload_patterns(const PatternTable& table) {
+    check(cudaMemcpyToSymbol(c_patterns, &table, sizeof(table)), "cudaMemcpyToSymbol patterns");
+}
+
+// Hashes the blob prefix of a hybrid key into c_hybrid on the current device.
+// Throws std::runtime_error, before touching the device, if the prefix is not
+// kHybridPrefixSize bytes.
+void upload_hybrid_prefix(std::string_view prefix) {
+    if (prefix.size() != kHybridPrefixSize) {
+        throw std::runtime_error(
+            "hybrid public key prefix has " + std::to_string(prefix.size()) + " bytes, expected " +
+            std::to_string(kHybridPrefixSize)
+        );
+    }
+
+    HybridMidstateBlocks blocks;
+    HybridHash hash{};
+    constexpr size_t kMidstateWords = sizeof(blocks.words) / sizeof(uint32_t);
+    // Big-endian message words; the low byte of the last one is the key's
+    uint32_t words[(kHybridPrefixSize + 3) / 4] = {};
+    static_assert(
+        sizeof(words) == sizeof(blocks.words) + sizeof(hash.block),
+        "the prefix words must fill the midstate blocks and HybridHash::block"
+    );
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        words[i / 4] |= static_cast<uint32_t>(static_cast<uint8_t>(prefix[i]))
+                        << (24 - 8 * (i % 4));
+    }
+    std::memcpy(blocks.words, words, sizeof(blocks.words));
+    std::memcpy(hash.block, words + kMidstateWords, sizeof(hash.block));
+
+    // OpenSSL has no supported way to export a SHA-256 midstate, so the
+    // device computes it with the compression routine the search uses.
+    hybrid_midstate_kernel<<<1, 1>>>(blocks);
+    check(cudaGetLastError(), "hybrid_midstate_kernel");
+    check(
+        cudaMemcpyFromSymbol(hash.midstate, g_hybrid_midstate, sizeof(hash.midstate)),
+        "cudaMemcpyFromSymbol hybrid midstate"
+    );
+    check(cudaMemcpyToSymbol(c_hybrid, &hash, sizeof(hash)), "cudaMemcpyToSymbol hybrid prefix");
 }
 
 }  // namespace

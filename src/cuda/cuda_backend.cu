@@ -1,5 +1,6 @@
 #include "cuda_backend.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -73,6 +74,9 @@ __global__ void __launch_bounds__(kBlockSize, kMinBlocksPerSm) pubkey_kernel(
     );
 }
 
+// kHybrid selects the ssh-mldsa44-ed25519 fingerprint of the prefix in
+// c_hybrid instead of the ssh-ed25519 key and fingerprint.
+template <bool kHybrid>
 __global__ void __launch_bounds__(
     kBlockSize,
     kMinBlocksPerSm
@@ -99,7 +103,13 @@ __global__ void __launch_bounds__(
                 make_seed(base_counter + static_cast<uint64_t>(k) * nthreads, seed);
             },
             [&](int k, const uint32_t* pk) {
-                if (matches_criteria(pk)) {
+                bool match;
+                if constexpr (kHybrid) {
+                    match = matches_hybrid_criteria(pk);
+                } else {
+                    match = matches_criteria(pk);
+                }
+                if (match) {
                     if (atomicCAS(&result->found, 0u, 1u) == 0u) {
                         uint32_t seed[8];
                         make_seed(base_counter + static_cast<uint64_t>(k) * nthreads, seed);
@@ -115,16 +125,17 @@ __global__ void __launch_bounds__(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Host helpers
-// ---------------------------------------------------------------------------
-
-void check(cudaError_t err, const char* what) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(
-            std::string("CUDA error (") + what + "): " + cudaGetErrorString(err)
-        );
-    }
+// Resident blocks of the search kernel on all SMs
+template <bool kHybrid>
+int resident_blocks(const cudaDeviceProp& prop) {
+    int blocks_per_sm = 0;
+    check(
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_sm, vanity_kernel<kHybrid>, kBlockSize, 0
+        ),
+        "cudaOccupancyMaxActiveBlocksPerMultiprocessor"
+    );
+    return std::max(blocks_per_sm, 1) * prop.multiProcessorCount;
 }
 
 }  // namespace
@@ -136,6 +147,13 @@ struct CudaBackend::Impl {
     NielsEntry* d_bases = nullptr;
     DeviceResult* d_result = nullptr;
     int grid_blocks = 0;
+    int hybrid_grid_blocks = 0;
+    // Whether the criteria last set are for a hybrid key
+    bool hybrid = false;
+
+    [[nodiscard]] int active_grid_blocks() const {
+        return hybrid ? hybrid_grid_blocks : grid_blocks;
+    }
 
     ~Impl() {
         // Another backend may have changed this host thread's current device.
@@ -177,15 +195,8 @@ CudaBackend::CudaBackend(int device) : impl_(std::make_unique<Impl>()) {
 
     check(cudaMalloc(&impl_->d_result, sizeof(DeviceResult)), "cudaMalloc result");
 
-    int blocks_per_sm = 0;
-    check(
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, vanity_kernel, kBlockSize, 0),
-        "cudaOccupancyMaxActiveBlocksPerMultiprocessor"
-    );
-    if (blocks_per_sm < 1) {
-        blocks_per_sm = 1;
-    }
-    impl_->grid_blocks = blocks_per_sm * impl_->prop.multiProcessorCount;
+    impl_->grid_blocks = resident_blocks<false>(impl_->prop);
+    impl_->hybrid_grid_blocks = resident_blocks<true>(impl_->prop);
 }
 
 CudaBackend::~CudaBackend() = default;
@@ -196,19 +207,39 @@ std::string CudaBackend::device_name() const {
 
 std::string CudaBackend::config_summary() const {
     const size_t table_bytes = kTableEntries * sizeof(NielsEntry);
-    return "window " + format_number(kWindow) + " bits, " + format_number(kPositions) +
-           " windows/key, table " + format_number(table_bytes / (1024 * 1024)) + " MiB, " +
-           format_number(static_cast<uint64_t>(impl_->grid_blocks)) + "x" +
-           format_number(kBlockSize) + " threads x " + format_number(kBatch) + " keys/inversion";
+    const auto threads = [](int blocks) {
+        return format_number(static_cast<uint64_t>(blocks)) + "x" + format_number(kBlockSize) +
+               " threads";
+    };
+    std::string summary =
+        "window " + format_number(kWindow) + " bits, " + format_number(kPositions) +
+        " windows/key, table " + format_number(table_bytes / (1024 * 1024)) + " MiB, " +
+        threads(impl_->grid_blocks) + " x " + format_number(kBatch) + " keys/inversion";
+    if (impl_->hybrid_grid_blocks != impl_->grid_blocks) {
+        summary += ", " + threads(impl_->hybrid_grid_blocks) + " for mldsa44-ed25519";
+    }
+    return summary;
 }
 
 uint64_t CudaBackend::keys_per_launch(uint32_t batches) const {
-    return static_cast<uint64_t>(impl_->grid_blocks) * kBlockSize * kBatch * batches;
+    return static_cast<uint64_t>(impl_->active_grid_blocks()) * kBlockSize * kBatch * batches;
 }
 
-void CudaBackend::set_criteria(const VanityCriteria& criteria) {
+void CudaBackend::set_criteria(
+    const VanityCriteria& criteria,
+    std::optional<std::string_view> hybrid_prefix
+) {
+    if (hybrid_prefix && !criteria.key.empty()) {
+        throw std::invalid_argument("mldsa44-ed25519 keys support only fingerprint patterns");
+    }
     check(cudaSetDevice(impl_->device), "cudaSetDevice");
-    upload_criteria(criteria);
+    // Encoded first so that invalid criteria leave the device untouched
+    const PatternTable patterns = encode_criteria(criteria);
+    if (hybrid_prefix) {
+        upload_hybrid_prefix(*hybrid_prefix);
+    }
+    upload_patterns(patterns);
+    impl_->hybrid = hybrid_prefix.has_value();
 }
 
 std::vector<Bytes32> CudaBackend::compute_public_keys(const std::vector<Bytes32>& seeds) {
@@ -253,7 +284,12 @@ CudaLaunchResult CudaBackend::launch(const Bytes32& base_seed, uint32_t batches)
     );
     check(cudaMemsetAsync(impl_->d_result, 0, sizeof(unsigned int)), "reset result");
 
-    vanity_kernel<<<impl_->grid_blocks, kBlockSize>>>(impl_->d_table, batches, impl_->d_result);
+    const int blocks = impl_->active_grid_blocks();
+    if (impl_->hybrid) {
+        vanity_kernel<true><<<blocks, kBlockSize>>>(impl_->d_table, batches, impl_->d_result);
+    } else {
+        vanity_kernel<false><<<blocks, kBlockSize>>>(impl_->d_table, batches, impl_->d_result);
+    }
     check(cudaGetLastError(), "vanity_kernel");
 
     DeviceResult host{};

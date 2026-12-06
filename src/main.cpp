@@ -55,7 +55,13 @@ constexpr size_t kGpuSelfTestKeys = 4096;
 std::atomic<bool> g_stop_flag(false);
 std::atomic<uint64_t> g_total_attempts(0);
 
+enum class KeyType {
+    Ed25519,
+    Mldsa44Ed25519
+};
+
 struct Options {
+    KeyType key_type = KeyType::Ed25519;
     VanityCriteria criteria;
     std::string output_file;
     int num_threads = 0;
@@ -80,9 +86,9 @@ void signal_handler(int /*signal*/) {
 void print_usage() {
     std::print(
         "Usage: vanissh [OPTIONS]\n\n"
-        "Generate Ed25519 SSH keys whose public key or SHA-256 fingerprint starts with,\n"
-        "ends with, or contains the strings you choose.\n\n"
+        "Generate SSH keys with a matching SHA-256 fingerprint or Ed25519 public key.\n\n"
         "Options:\n"
+        "  -t, --key-type TYPE                ed25519 (default) or mldsa44-ed25519\n"
         "  -p, --prefix PREFIX                Desired prefix of the base64 public key\n"
         "  -s, --suffix SUFFIX                Desired suffix of the base64 public key\n"
         "  -c, --contains STRING              String that must appear anywhere in the\n"
@@ -101,6 +107,7 @@ void print_usage() {
         "  -h, --help                         Show this help message\n\n"
         "Notes:\n"
         "  - At least one pattern must be specified; all given patterns must match.\n"
+        "  - mldsa44-ed25519 accepts only fingerprint patterns (-P, -S, -C).\n"
         "  - Ed25519 public keys always start with 'AAAAC3NzaC1lZDI1NTE5AAAAI', which is\n"
         "      skipped when matching prefixes. The character after it is one of A-P.\n"
         "  - Fingerprint patterns apply to the 43 characters after 'SHA256:', the last\n"
@@ -110,6 +117,7 @@ void print_usage() {
         "  vanissh -c 1337 -i\n"
         "  vanissh -p abc -i -o id_ed25519\n"
         "  vanissh -S cafe -i\n"
+        "  vanissh -t mldsa44-ed25519 -P cafe -o id_mldsa44_ed25519\n"
 #ifdef VANISSH_CUDA
         "  vanissh -g all -s TEST -o id_ed25519\n"
         "  vanissh -g 0,2 -s TEST\n"
@@ -138,6 +146,7 @@ std::optional<int> parse_int(std::string_view text) {
 // Returns false if the program should exit with exit_code
 bool parse_options(int argc, char* argv[], Options& options, int& exit_code) {
     static const option long_options[] = {
+        {"key-type", required_argument, nullptr, 't'},
         {"prefix", required_argument, nullptr, 'p'},
         {"suffix", required_argument, nullptr, 's'},
         {"contains", required_argument, nullptr, 'c'},
@@ -154,8 +163,20 @@ bool parse_options(int argc, char* argv[], Options& options, int& exit_code) {
 
     exit_code = 1;
     int c = 0;
-    while ((c = getopt_long(argc, argv, "p:s:c:P:S:C:j:g:o:ih", long_options, nullptr)) != -1) {
+    while ((c = getopt_long(argc, argv, "t:p:s:c:P:S:C:j:g:o:ih", long_options, nullptr)) != -1) {
         switch (c) {
+            case 't': {
+                const std::string_view type(optarg);
+                if (type == "ed25519") {
+                    options.key_type = KeyType::Ed25519;
+                } else if (type == "mldsa44-ed25519") {
+                    options.key_type = KeyType::Mldsa44Ed25519;
+                } else {
+                    std::println(stderr, "Error: Key type must be ed25519 or mldsa44-ed25519");
+                    return false;
+                }
+                break;
+            }
             case 'p':
                 options.criteria.key.prefix = optarg;
                 break;
@@ -286,7 +307,10 @@ validate_pattern(std::string_view name, const VanityPattern& pattern, const Vani
 }
 
 // Returns a message if the criteria are malformed or can never match a key
-std::optional<std::string> validate_criteria(const VanityCriteria& criteria) {
+std::optional<std::string> validate_criteria(const VanityCriteria& criteria, KeyType type) {
+    if (type == KeyType::Mldsa44Ed25519 && !criteria.key.empty()) {
+        return "mldsa44-ed25519 accepts only fingerprint patterns (-P, -S, -C)";
+    }
     if (auto error = validate_pattern("Public key", criteria.key, kKeyTarget)) {
         return error;
     }
@@ -393,7 +417,7 @@ int main(int argc, char* argv[]) {
         return exit_code;
     }
 
-    if (const auto error = validate_criteria(options.criteria)) {
+    if (const auto error = validate_criteria(options.criteria, options.key_type)) {
         std::println(stderr, "Error: {}", *error);
         return 1;
     }
@@ -404,6 +428,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 #endif
+
+    std::unique_ptr<Mldsa44Key> hybrid;
+    if (options.key_type == KeyType::Mldsa44Ed25519) {
+        try {
+            hybrid = std::make_unique<Mldsa44Key>();
+        } catch (const std::exception& e) {
+            std::println(stderr, "Error: {}", e.what());
+            return 1;
+        }
+    }
 
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
@@ -426,6 +460,7 @@ int main(int argc, char* argv[]) {
     std::println("VaniSSH Version {}\n", kVersion);
     std::println("Key generation parameters:");
     std::println("==========================");
+    std::println("Key type: {}", hybrid ? "mldsa44-ed25519" : "ed25519");
     const std::tuple<std::string_view, std::string_view, const std::string&> patterns[] = {
         {"Public key", "prefix", options.criteria.key.prefix},
         {"Public key", "suffix", options.criteria.key.suffix},
@@ -473,12 +508,12 @@ int main(int argc, char* argv[]) {
     try {
 #ifdef VANISSH_CUDA
         if (gpu) {
-            result = gpu->generate(options.criteria, &g_stop_flag, &g_total_attempts);
+            result = gpu->generate(options.criteria, &g_stop_flag, &g_total_attempts, hybrid.get());
         } else
 #endif
         {
             result = SSHKeyGenerator::generate_vanity_key(
-                options.criteria, options.num_threads, &g_stop_flag, &g_total_attempts
+                options.criteria, options.num_threads, &g_stop_flag, &g_total_attempts, hybrid.get()
             );
         }
     } catch (const std::exception& e) {

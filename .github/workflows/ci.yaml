@@ -57,6 +57,42 @@ jobs:
       - name: Test
         run: meson test -C build --print-errorlogs
 
+  hybrid:
+    name: Linux, CPU backend, hybrid keys
+    runs-on: ubuntu-24.04
+    # Hybrid keys need OpenSSL 3.5 or newer to generate and OpenSSH 10.6 or newer to verify, and
+    # Debian forky packages both. The cpu job keeps covering OpenSSL 3.0, which has no ML-DSA.
+    container: debian:forky
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config g++ libssl-dev openssh-client python3
+
+      - name: Configure
+        run: |
+          meson setup build --buildtype=release \
+            -Denable_native=false -Denable_cuda=disabled
+
+      - name: Build
+        run: meson compile -C build
+
+      - name: Test
+        run: meson test -C build --print-errorlogs
+
+      # meson test counts a skipped test as a pass. Run directly, the exit status 77 the test
+      # uses for an OpenSSH without hybrid keys fails this step.
+      - name: Test hybrid keys against OpenSSH
+        run: python3 tests/hybrid_test.py build/vanissh -j 2
+
   cuda:
     name: Linux, CUDA backend
     runs-on: ubuntu-24.04

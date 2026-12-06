@@ -3,32 +3,32 @@
 > [!WARNING]
 > VaniSSH generates keys with OpenSSL, but it has not been independently audited. Other vanity key generators have shipped serious vulnerabilities before, such as [Profanity](https://blog.1inch.io/a-vulnerability-disclosed-in-profanity-an-ethereum-vanity-address-tool/). Understand the risks before using a vanity key for anything important.
 
-VaniSSH generates Ed25519 SSH keys whose public key or SHA-256 fingerprint starts with, ends with, or contains strings of your choice. It generates random keys until one matches, so the result is an ordinary key that happens to look the way you want.
+VaniSSH generates Ed25519 and hybrid ML-DSA-44/Ed25519 SSH keys whose SHA-256 fingerprint starts with, ends with, or contains strings of your choice. For Ed25519 you can also match the public key itself.
 
 <img width="1058" height="808" alt="VaniSSH screenshot" src="https://github.com/user-attachments/assets/0ae27b70-0f3f-411b-853b-8bb801bcc40c" />
 
 ## Features
 
-- **Prefix, suffix and substring matching** on the public key, on its SHA-256 fingerprint, or on both at once, case-sensitive or not.
+- **Prefix, suffix and substring matching** on SHA-256 fingerprints, case-sensitive or not. Ed25519 public keys can be matched separately or together with their fingerprints.
 - **CPU backend** built on OpenSSL, using every core.
-- **CUDA backend** that runs the whole key derivation on the GPU: about 250 million keys per second on an RTX A6000, roughly 500 times a Ryzen 9 5950X.
+- **CUDA backend** that searches Ed25519 candidates on the GPU: about 250 million plain Ed25519 keys per second on an RTX A6000, roughly 500 times a Ryzen 9 5950X.
 - **Multi-GPU search** uses all visible GPUs or a selected subset, stopping at the first verified match.
 - **Verified results**: every key found on the GPU is re-derived with OpenSSL before it is accepted.
 - **OpenSSH key format** output with owner-only permissions, ready for `~/.ssh`.
 
 ## Installation
 
-Download the Linux x86-64 binary from [GitHub Releases](https://github.com/k4yt3x/vanissh/releases/latest) and put `vanissh` on your `PATH`. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later); the GPU backend needs an NVIDIA driver with CUDA 13 support (R580 or newer). Other platforms can build from source, see [Building](#building).
+Download the Linux x86-64 binary from [GitHub Releases](https://github.com/k4yt3x/vanissh/releases/latest) and put `vanissh` on your `PATH`. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later); the GPU backend needs an NVIDIA driver with CUDA 13 support (R580 or newer). The release binary includes its own libcrypto, so hybrid generation does not depend on the system OpenSSL version. Other platforms can build from source, see [Building](#building).
 
 ## Usage
 
 ```console
 Usage: vanissh [OPTIONS]
 
-Generate Ed25519 SSH keys whose public key or SHA-256 fingerprint starts with,
-ends with, or contains the strings you choose.
+Generate SSH keys with a matching SHA-256 fingerprint or Ed25519 public key.
 
 Options:
+  -t, --key-type TYPE                ed25519 (default) or mldsa44-ed25519
   -p, --prefix PREFIX                Desired prefix of the base64 public key
   -s, --suffix SUFFIX                Desired suffix of the base64 public key
   -c, --contains STRING              String that must appear anywhere in the
@@ -46,6 +46,7 @@ Options:
 
 Notes:
   - At least one pattern must be specified; all given patterns must match.
+  - mldsa44-ed25519 accepts only fingerprint patterns (-P, -S, -C).
   - Ed25519 public keys always start with 'AAAAC3NzaC1lZDI1NTE5AAAAI', which is
       skipped when matching prefixes. The character after it is one of A-P.
   - Fingerprint patterns apply to the 43 characters after 'SHA256:', the last
@@ -56,9 +57,12 @@ Examples:
   vanissh -c 1337 -i
   vanissh -p abc -i -o id_ed25519
   vanissh -S cafe -i
+  vanissh -t mldsa44-ed25519 -P cafe -o id_mldsa44_ed25519
   vanissh -g all -s TEST -o id_ed25519
   vanissh -g 0,2 -s TEST
 ```
+
+Use `-t mldsa44-ed25519` for an OpenSSH hybrid signing key. It works with OpenSSH 10.6 and later, not the experimental `@openssh.com` key type in earlier versions. This changes the authentication key, not the SSH connection’s key exchange.
 
 `-g`/`--gpus` is only available when VaniSSH was built with CUDA support (see [Building](#building)).
 
@@ -96,7 +100,7 @@ The private key goes to stdout unless `--output` is given; the file is created w
 
 ## Performance
 
-Every character multiplies the expected number of attempts by 64 (32 for a letter matched case-insensitively), on the public key and the fingerprint alike. Measured rates:
+Every character multiplies the expected number of attempts by 64 (32 for a letter matched case-insensitively), on the public key and the fingerprint alike. Measured Ed25519 rates:
 
 | Backend | Keys per second |
 | --- | --- |
@@ -114,17 +118,18 @@ Expected search times for a case-sensitive pattern of a given length:
 | 8 | 281.5 T | 13 days | 17.9 years |
 | 9 | 18.0 P | 2.3 years | 1142.5 years |
 
-Fingerprint patterns cost about 5% on the GPU and nothing measurable on the CPU. Combined with a public key pattern, the search runs at the public key rate.
+For plain Ed25519, fingerprint patterns cost about 5% on the GPU and nothing measurable on the CPU. Combined with a public key pattern, the search runs at the public key rate. The RTX A6000 also searches about 250 million hybrid fingerprints per second: it hashes the fixed part of the hybrid public key once, leaving only two SHA-256 blocks per candidate.
 
 ## Security
 
 - **Entropy.** CPU keys come from OpenSSL's key generation. GPU keys are derived from a fresh 256-bit seed drawn from OpenSSL's CSPRNG for every launch, so every candidate is a uniformly random 256-bit value.
+- **Hybrid keys.** OpenSSL generates a fresh ML-DSA-44 component for each output key, independently of the Ed25519 candidates. The search varies only the Ed25519 component, matching the SHA-256 fingerprint of the *entire* OpenSSH public key. The ML-DSA private seed stays on the host, including during multi-GPU search. A vanity string is not a substitute for checking the full fingerprint.
 - **Verification.** At startup 4096 keys from each selected GPU are compared with OpenSSL, and every key a GPU reports is re-derived and re-matched with OpenSSL before it is written. A GPU bug can only make the search fail, never produce a wrong key.
 - **Key files** are created with mode 0600 and never overwritten.
 
 ## Building
 
-Requires a C++23 compiler, Meson 1.1 or later, Ninja and the OpenSSL development files. CUDA Toolkit 12 or later is optional for the GPU backend, [just](https://github.com/casey/just) for the recipes below.
+Requires a C++23 compiler, Meson 1.1 or later, Ninja and the OpenSSL development files. Source builds need OpenSSL 3.5 or newer with ML-DSA-44 available for hybrid keys; older OpenSSL installations still support Ed25519. CUDA Toolkit 12 or later is optional for the GPU backend, [just](https://github.com/casey/just) for the recipes below.
 
 ```bash
 sudo pacman -S base-devel meson openssl clang ninja just cuda        # Arch Linux (cuda optional)
